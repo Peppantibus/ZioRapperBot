@@ -53,6 +53,8 @@ Environment variables used by the bot:
 | `YTDL_RETRIES` | `2` | Retry count for yt-dlp operations. |
 | `IDLE_TIMEOUT` | `300` | Seconds before disconnecting when idle. |
 | `BUFFERED_PLAYBACK` | `0` | Set to `1` to pre-download each track before playback. |
+| `REFRESH_STREAM_URL` | `1` | Set to `1` to refresh YouTube URLs before playback (prevents expiry). |
+| `ENABLE_AUDIO_DIAGNOSTICS` | `0` | Set to `1` to enable audio streaming diagnostics logging. |
 | `SPOTIFY_CLIENT_ID` | empty | Spotify client id (optional). |
 | `SPOTIFY_CLIENT_SECRET` | empty | Spotify client secret (optional). |
 | `SPOTIFY_TIMEOUT` | `10` | Seconds to wait for Spotify API calls. |

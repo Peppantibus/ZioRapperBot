@@ -13,6 +13,23 @@ from .models import Playlist, PlaylistEntry, SearchResult, Track
 
 logger = logging.getLogger(__name__)
 
+# Base yt-dlp options to avoid YouTube SABR streaming issues.
+# Uses android client which provides direct URLs without SABR.
+# See: https://github.com/yt-dlp/yt-dlp/issues/12482
+YTDL_BASE_OPTS: dict = {
+    "quiet": True,
+    "no_warnings": True,
+    "extractor_args": {
+        "youtube": {
+            # Use android client to avoid SABR streaming
+            "player_client": ["android"],
+        }
+    },
+}
+
+# Format selector that prefers stable audio formats
+YTDL_AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+
 
 class YtdlClient:
     """Thin async wrapper around yt-dlp for search and extraction."""
@@ -54,9 +71,9 @@ class YtdlClient:
 
         def _search() -> List[Track]:
             ydl_opts = {
-                "quiet": True,
+                **YTDL_BASE_OPTS,
                 "skip_download": True,
-                "format": "bestaudio/best",
+                "format": YTDL_AUDIO_FORMAT,
                 "default_search": "ytsearch",
                 "noplaylist": True,
             }
@@ -110,9 +127,9 @@ class YtdlClient:
 
         def _extract() -> Track:
             ydl_opts = {
-                "quiet": True,
+                **YTDL_BASE_OPTS,
                 "skip_download": True,
-                "format": "bestaudio/best",
+                "format": YTDL_AUDIO_FORMAT,
                 "noplaylist": True,
                 "default_search": "ytsearch",
             }
@@ -173,7 +190,7 @@ class YtdlClient:
 
         def _extract_flat() -> Playlist | None:
             ydl_opts = {
-                "quiet": True,
+                **YTDL_BASE_OPTS,
                 "skip_download": True,
                 "extract_flat": True,
                 "default_search": "ytsearch",
