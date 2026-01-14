@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import tempfile
+from typing import Optional
+
+import discord
+import yt_dlp
+
+from ..config import Settings
+from ..utils.async_utils import run_blocking
+from .models import Track
+
+
+logger = logging.getLogger(__name__)
+
+FFMPEG_OPTIONS = {
+    "before_options": (
+        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+        "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
+        "-analyzeduration 0 -probesize 32k"
+    ),
+    "options": "-vn -sn -dn -bufsize 64k -b:a 128k -ar 48000",
+}
+
+
+class GuildMusicPlayer:
+    """Manage per-guild playback and queueing."""
+
+    def __init__(self, bot: discord.Client, settings: Settings) -> None:
+        self._bot = bot
+        self._settings = settings
+        self._queue: asyncio.Queue[Optional[Track]] = asyncio.Queue()
+        self._player_task: Optional[asyncio.Task] = None
+        self._voice_client: Optional[discord.VoiceClient] = None
+        self.current: Optional[Track] = None
+
+    async def enqueue(self, track: Track, voice_client: discord.VoiceClient) -> None:
+        """Add a track to the queue and start playback if idle."""
+
+        self._voice_client = voice_client
+        logger.debug("Enqueue track title=%s queue_size=%s", track.title, self._queue.qsize())
+        await self._queue.put(track)
+        if not self._player_task or self._player_task.done():
+            self._player_task = asyncio.create_task(self._player_loop())
+
+    async def stop(self, disconnect: bool = True) -> None:
+        """Stop playback, clear the queue, and optionally disconnect."""
+
+        self._drain_queue()
+        if self._voice_client and (self._voice_client.is_playing() or self._voice_client.is_paused()):
+            self._voice_client.stop()
+        if disconnect and self._voice_client and self._voice_client.is_connected():
+            await self._voice_client.disconnect(force=True)
+        if self._player_task and not self._player_task.done():
+            await self._queue.put(None)
+
+    def skip(self) -> bool:
+        """Skip the currently playing track."""
+
+        if not self._voice_client or not self._voice_client.is_playing():
+            return False
+        self._voice_client.stop()
+        return True
+
+    def pause(self) -> bool:
+        """Pause the current track if playing."""
+
+        if not self._voice_client or not self._voice_client.is_playing():
+            return False
+        self._voice_client.pause()
+        return True
+
+    def resume(self) -> bool:
+        """Resume the current track if paused."""
+
+        if not self._voice_client or not self._voice_client.is_paused():
+            return False
+        self._voice_client.resume()
+        return True
+
+    def is_playing(self) -> bool:
+        return bool(self._voice_client and self._voice_client.is_playing())
+
+    def is_paused(self) -> bool:
+        return bool(self._voice_client and self._voice_client.is_paused())
+
+    def get_queue(self) -> list[Track]:
+        if not self._queue:
+            return []
+        return list(self._queue._queue)  # type: ignore[attr-defined]
+
+    async def _player_loop(self) -> None:
+        try:
+            while True:
+                try:
+                    track = await asyncio.wait_for(
+                        self._queue.get(), timeout=self._settings.idle_timeout
+                    )
+                except asyncio.TimeoutError:
+                    await self.stop(disconnect=True)
+                    return
+
+                if track is None:
+                    return
+
+                await self._play_track(track)
+                self._queue.task_done()
+        except asyncio.CancelledError:
+            logger.info("Player loop cancelled")
+        finally:
+            self.current = None
+
+    async def _play_track(self, track: Track) -> None:
+        self.current = track
+        if not self._voice_client:
+            return
+
+        done = asyncio.Event()
+        start_time = asyncio.get_running_loop().time()
+        expected_duration = track.duration
+        local_path: Optional[str] = None
+        monitor_task: Optional[asyncio.Task] = None
+
+        def _after(error: Optional[Exception]) -> None:
+            if error:
+                logger.exception("Playback error", exc_info=error)
+            elapsed = self._bot.loop.time() - start_time
+            if expected_duration and elapsed + 2 < expected_duration:
+                logger.debug(
+                    "Playback ended early title=%s elapsed=%.2fs expected=%ss",
+                    track.title,
+                    elapsed,
+                    expected_duration,
+                )
+            logger.debug(
+                "Playback finished title=%s elapsed=%.2fs",
+                track.title,
+                elapsed,
+            )
+            self._bot.loop.call_soon_threadsafe(done.set)
+
+        if self._settings.buffered_playback:
+            buffered_start = asyncio.get_running_loop().time()
+            local_path = await self._download_to_file(track.webpage_url)
+            buffered_elapsed = asyncio.get_running_loop().time() - buffered_start
+            if local_path:
+                logger.debug(
+                    "Buffered playback ready file=%s download_time=%.2fs",
+                    local_path,
+                    buffered_elapsed,
+                )
+            else:
+                logger.debug(
+                    "Buffered playback unavailable, falling back to stream download_time=%.2fs",
+                    buffered_elapsed,
+                )
+
+        logger.debug(
+            "Starting playback title=%s duration=%s",
+            track.title,
+            track.duration,
+        )
+        source_input = local_path or track.stream_url
+        source = discord.FFmpegOpusAudio(source_input, **FFMPEG_OPTIONS)
+        self._voice_client.play(source, after=_after)
+        monitor_task = asyncio.create_task(
+            self._monitor_playback(track.title, done, start_time)
+        )
+        await done.wait()
+
+        if monitor_task:
+            monitor_task.cancel()
+
+        if local_path:
+            self._cleanup_buffered_file(local_path)
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _monitor_playback(
+        self, title: str, done: asyncio.Event, start_time: float
+    ) -> None:
+        """Log brief playback gaps (debug-only)."""
+
+        saw_gap = False
+        try:
+            while not done.is_set():
+                await asyncio.sleep(0.5)
+                if not self._voice_client:
+                    continue
+                if self._voice_client.is_paused():
+                    saw_gap = False
+                    continue
+                if not self._voice_client.is_playing():
+                    if not saw_gap:
+                        elapsed = self._bot.loop.time() - start_time
+                        logger.debug(
+                            "Playback gap detected title=%s elapsed=%.2fs",
+                            title,
+                            elapsed,
+                        )
+                        saw_gap = True
+                    continue
+                if saw_gap:
+                    elapsed = self._bot.loop.time() - start_time
+                    logger.debug(
+                        "Playback resumed title=%s elapsed=%.2fs",
+                        title,
+                        elapsed,
+                    )
+                    saw_gap = False
+        except asyncio.CancelledError:
+            return
+
+    async def _download_to_file(self, url: str) -> Optional[str]:
+        def _download() -> Optional[str]:
+            temp_dir = tempfile.mkdtemp(prefix="ziopper_")
+            ydl_opts = {
+                "quiet": True,
+                "skip_download": False,
+                "format": "bestaudio/best",
+                "noplaylist": True,
+                "outtmpl": os.path.join(temp_dir, "%(id)s.%(ext)s"),
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if "entries" in info:
+                    entries = info.get("entries") or []
+                    if not entries:
+                        return None
+                    info = entries[0]
+                filename = ydl.prepare_filename(info)
+            return filename if filename and os.path.exists(filename) else None
+
+        try:
+            return await run_blocking(
+                _download,
+                timeout=self._settings.ytdl_extract_timeout,
+                retries=self._settings.ytdl_retries,
+            )
+        except Exception:
+            logger.debug("Buffered playback download failed", exc_info=True)
+            return None
+
+    def _cleanup_buffered_file(self, path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            logger.debug("Failed to remove buffered file %s", path, exc_info=True)
+            return
+
+        try:
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            logger.debug("Failed to remove buffered dir for %s", path, exc_info=True)
